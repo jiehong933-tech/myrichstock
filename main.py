@@ -5,8 +5,9 @@ import os
 import re
 import sys
 import time
-from datetime import datetime, timezone, timedelta
+from datetime import date, datetime, timezone, timedelta
 
+import pandas as pd
 import requests
 import yfinance as yf
 
@@ -56,7 +57,7 @@ TDCC_URLS = [
     "https://opendata.tdcc.com.tw/getOD.ashx?id=1-5",
     "https://smart.tdcc.com.tw/opendata/getOD.ashx?id=1-5",
 ]
-# 證交所每日收盤資料，用來查中文名稱
+# 證交所每日收盤行情：最新一天的收盤價、漲跌、中文名稱
 TWSE_DAILY_URL = "https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL"
 BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36"
 
@@ -100,13 +101,67 @@ def drop_intraday(hist):
         return hist
     return hist[hist.index.date < now.date()]
 
-def price_change(closes):
-    """回傳 (最新收盤價, 漲跌, 漲跌幅%)"""
-    price = float(closes.iloc[-1])
-    if len(closes) < 2:
-        return price, 0.0, 0.0
-    prev = float(closes.iloc[-2])
-    return price, price - prev, (price - prev) / prev * 100
+def fetch_twse_daily():
+    """證交所每日收盤行情，回傳 {代號: {"name", "date", "close", "change"}}；抓不到就回傳空 dict
+
+    Yahoo 的台股日線偶爾會整天缺資料、或隔天才補上，所以最新一天的收盤以證交所為準。
+    """
+    try:
+        resp = requests.get(TWSE_DAILY_URL, timeout=30)
+        resp.raise_for_status()
+        items = resp.json()
+    except (requests.RequestException, ValueError) as e:
+        print(f"⚠️ 證交所收盤行情抓取失敗，只用 Yahoo 的資料：{e}")
+        return {}
+
+    daily = {}
+    for item in items:
+        try:
+            info = daily[item["Code"]] = {"name": item["Name"], "date": None, "close": None, "change": None}
+        except (KeyError, TypeError):
+            continue
+        try:
+            roc = item["Date"]  # 民國年，例如 1151201
+            info["date"] = date(int(roc[:-4]) + 1911, int(roc[-4:-2]), int(roc[-2:]))
+            info["close"] = float(item["ClosingPrice"].replace(",", ""))
+            info["change"] = float(item["Change"].replace(",", ""))
+        except (KeyError, TypeError, ValueError):
+            pass  # 當天沒成交（收盤價是 --）或漲跌欄位不是數字
+    return daily
+
+def official_close(twse, ticker):
+    """證交所的最新收盤；沒有這檔、沒成交或日期不明就回傳 None（上櫃的 .TWO 不在證交所）"""
+    info = twse.get(ticker.removesuffix(".TW"))
+    if info and info["date"] and info["close"] is not None:
+        return info
+    return None
+
+def with_official(prices, official, overwrite):
+    """把證交所的收盤補進 Yahoo 的價格序列
+
+    overwrite=False 給還原權值價用：只補 Yahoo 還沒有的新日期，不改已經還原過的舊資料
+    """
+    if not official:
+        return prices
+    day = pd.Timestamp(official["date"]).tz_localize(prices.index.tz)
+    if not overwrite and day <= prices.index[-1]:
+        return prices
+    prices = prices.copy()
+    prices[day] = official["close"]
+    return prices.sort_index()
+
+def latest_price(closes, official):
+    """回傳 (收盤日, 收盤價, 漲跌, 漲跌幅%)；最新一天是證交所的資料時，漲跌也用證交所的"""
+    closes = with_official(closes, official, overwrite=True)
+    day, price = closes.index[-1].date(), float(closes.iloc[-1])
+    if official and official["date"] == day and official["change"] is not None:
+        change = official["change"]
+    elif len(closes) > 1:
+        change = price - float(closes.iloc[-2])
+    else:
+        change = 0.0
+    prev = price - change
+    return day, price, change, change / prev * 100 if prev else 0.0
 
 def format_change(change, pct):
     if change > 0:
@@ -142,12 +197,11 @@ def format_frequency(times):
     return FREQUENCY_NAMES.get(times, f"一年 {times} 次")
 
 # === 5. 報價（0050、正二） ===
-def build_quote(ticker, name):
+def build_quote(ticker, name, twse):
     hist = fetch_history(ticker, "2y")
-    closes = hist["Close"].dropna()
-    price, change, pct = price_change(closes)
+    day, price, change, pct = latest_price(hist["Close"].dropna(), official_close(twse, ticker))
     dividend, times = recent_year_dividend(hist)
-    print(f"  {closes.index[-1].date()} 收盤 {price:.2f}，近一年配息 {dividend:.3f}（{times} 次）")
+    print(f"  {day} 收盤 {price:.2f}，近一年配息 {dividend:.3f}（{times} 次）")
 
     code = ticker.removesuffix(".TW")
     lines = [f"• {html.escape(name)} ({code})：<code>{price:.2f}</code> {format_change(change, pct)}"]
@@ -158,15 +212,14 @@ def build_quote(ticker, name):
         )
     else:
         lines.append("   近一年沒有配息")
-    return "\n".join(lines), closes.index[-1].date()
+    return "\n".join(lines), day
 
 # === 6. 高股息估價 ===
-def build_valuation(ticker, info):
+def build_valuation(ticker, info, twse):
     hist = fetch_history(ticker, "2y")
-    closes = hist["Close"].dropna()
-    price, change, pct = price_change(closes)
+    day, price, change, pct = latest_price(hist["Close"].dropna(), official_close(twse, ticker))
     dividend, times = recent_year_dividend(hist)
-    print(f"  {closes.index[-1].date()} 收盤 {price:.2f}，近一年配息 {dividend:.3f}（{times} 次）")
+    print(f"  {day} 收盤 {price:.2f}，近一年配息 {dividend:.3f}（{times} 次）")
     if not times:
         raise RuntimeError("抓不到近一年的配息資料")
 
@@ -186,7 +239,7 @@ def build_valuation(ticker, info):
         lines.append(f"🔴 <b>【快買進！價格甜了】</b>比目標便宜 {cheap_price - price:.2f} 元")
     else:
         lines.append(f"🟢 <b>【觀望】</b>還差 {price - cheap_price:.2f} 元")
-    return "\n".join(lines), is_buy, closes.index[-1].date()
+    return "\n".join(lines), is_buy, day
 
 # === 7. 今年以來漲幅（正二 + 受益人數前五的主動式 ETF） ===
 def fetch_active_etf_holders():
@@ -223,17 +276,7 @@ def fetch_active_etf_holders():
         raise RuntimeError("集保資料裡找不到主動式 ETF")
     return data_date, holders
 
-def fetch_twse_names():
-    """回傳 {代號: 中文名稱}；抓不到就回傳空 dict，報告裡只顯示代號"""
-    try:
-        resp = requests.get(TWSE_DAILY_URL, timeout=30)
-        resp.raise_for_status()
-        return {item["Code"]: item["Name"] for item in resp.json()}
-    except (requests.RequestException, ValueError, KeyError, TypeError) as e:
-        print(f"⚠️ 證交所名稱抓取失敗，只顯示代號：{e}")
-        return {}
-
-def performance(ticker, year):
+def performance(ticker, year, twse):
     """回傳 (今年以來報酬, 成立以來報酬, 成立日)；用還原權值價計算，所以有含配息
 
     Yahoo 的台股 ETF 資料從基金成立日（募集期的淨值，通常是 10 元）開始，
@@ -243,27 +286,27 @@ def performance(ticker, year):
     """
     hist = fetch_history(ticker, "max")
     prices = (hist["Adj Close"] if "Adj Close" in hist else hist["Close"]).dropna()
+    prices = with_official(prices, official_close(twse, ticker), overwrite=False)
     price = prices.iloc[-1]
     before = prices[prices.index.year < year]
     year_start = before.iloc[-1] if not before.empty else prices.iloc[0]
     return price / year_start - 1, price / prices.iloc[0] - 1, prices.index[0].date()
 
-def build_ytd_section(year):
+def build_ytd_section(year, twse):
     """回傳 (區塊文字, 錯誤清單)"""
     lines, errors = [f"🏁 <b>{year} 今年以來漲幅</b>（含息）"], []
 
     for ticker, name in ytd_targets.items():
         print(f"正在計算 {ticker} 今年以來漲幅...")
         try:
-            ytd, _, _ = performance(ticker, year)
+            ytd, _, _ = performance(ticker, year, twse)
             print(f"  今年 {ytd:+.2%}")
         except Exception as e:
             errors.append(f"{ticker} {e}"[:200])
             continue
         lines.append(f"• {html.escape(name)} ({ticker.removesuffix('.TW')})：<code>{ytd:+.2%}</code>")
 
-    names = fetch_twse_names()
-    print(f"證交所名稱：{len(names)} 筆")
+    names = {code: info["name"] for code, info in twse.items()}
     print("正在抓集保受益人數...")
     try:
         data_date, holders = fetch_active_etf_holders()
@@ -282,7 +325,7 @@ def build_ytd_section(year):
         print(f"正在計算 {code}（受益人 {count} 人）...")
         for ticker in tickers:
             try:
-                ytd, since_inception, founded = performance(ticker, year)
+                ytd, since_inception, founded = performance(ticker, year, twse)
                 print(f"  {ticker} 今年 {ytd:+.2%}，成立以來 {since_inception:+.2%}（{founded} 成立）")
                 break
             except Exception as e:
@@ -318,11 +361,8 @@ def main():
 
     now = datetime.now(TW_TZ)
     print(f"執行時間：{now:%Y-%m-%d %H:%M}")
-    if os.environ.get("DRY_RUN") == "true":  # TEMP-DIAG
-        for t in ("0050.TW", "0056.TW"):  # TEMP-DIAG
-            print(t, yf.Ticker(t).history(period="10d", auto_adjust=False)[["Close"]].tail(4).to_string())  # TEMP-DIAG
-        twse = requests.get(TWSE_DAILY_URL, timeout=30).json()  # TEMP-DIAG
-        print([x for x in twse if x.get("Code") in ("0050", "0056")])  # TEMP-DIAG
+    twse = fetch_twse_daily()
+    print(f"證交所收盤行情：{len(twse)} 筆")
 
     quote_lines, valuation_blocks, errors, data_dates = [], [], [], []
     has_opportunity = False
@@ -330,7 +370,7 @@ def main():
     for ticker, name in quote_targets.items():
         print(f"正在檢查 {ticker}...")
         try:
-            line, data_date = build_quote(ticker, name)
+            line, data_date = build_quote(ticker, name, twse)
         except Exception as e:
             print(f"❌ {ticker} {e}")
             errors.append(f"{ticker} {e}"[:200])
@@ -341,7 +381,7 @@ def main():
     for ticker, info in dividend_targets.items():
         print(f"正在檢查 {ticker}...")
         try:
-            block, is_buy, data_date = build_valuation(ticker, info)
+            block, is_buy, data_date = build_valuation(ticker, info, twse)
         except Exception as e:
             print(f"❌ {ticker} {e}")
             errors.append(f"{ticker} {e}"[:200])
@@ -362,7 +402,7 @@ def main():
         print(f"💤 最新資料是 {latest_date}，上次已經發過（休市或 Yahoo 還沒更新），不重複發送。")
         return 0
 
-    ytd_section, ytd_errors = build_ytd_section(now.year)
+    ytd_section, ytd_errors = build_ytd_section(now.year, twse)
     for e in ytd_errors:
         print(f"❌ {e}")
     errors += ytd_errors

@@ -7,6 +7,7 @@
 - **高股息估價**：00878、00919、0056、00713，用近一年配息算殖利率，低於目標買價就提醒「快買進」
 
 每一檔的近一年配息都會從 Yahoo 自動計算（自動判斷月配／季配／半年配／年配），配息金額變了也不用改程式。
+最新一天的收盤價、漲跌以證交所公布的為準（Yahoo 的台股日線偶爾會整天缺資料，或隔天才補上）；歷史股價和配息用 Yahoo。
 
 ## 設定
 
@@ -25,7 +26,7 @@ GitHub 的排程常常延遲好幾個小時、甚至被跳過（2026 年下半�
 
 ### 想準時收到：用外部排程呼叫
 
-GitHub 的排程不準，可以改用外部排程服務（例如 [cron-job.org](https://cron-job.org)）在固定時間呼叫 GitHub API：
+GitHub 的排程不準，可以改用外部排程服務（例如 [cron-job.org](https://cron-job.org)）在每個交易日台灣時間 14:30 呼叫 GitHub API：
 
 - 網址：`https://api.github.com/repos/jiehong933-tech/myrichstock/actions/workflows/daily_check.yml/dispatches`
 - 方法：`POST`
