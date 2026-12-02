@@ -7,8 +7,17 @@ on:
     # 同一天的資料只會發一次（上次發送的資料日期記在快取裡）
     - cron: '5 6,9,12 * * 1-5'
 
-  # 允許手動按按鈕執行
+  # 允許手動按按鈕執行；外部排程（例如 cron-job.org）也從這裡呼叫，並帶 auto=true
   workflow_dispatch:
+    inputs:
+      auto:
+        description: '外部排程呼叫用：同一天的資料只發一次（手動執行不用勾）'
+        type: boolean
+        default: false
+      dry_run:
+        description: '試跑：只在執行紀錄印出報告，不發送 Telegram、不記錄'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -41,13 +50,16 @@ jobs:
       uses: actions/cache/restore@v6
       with:
         path: report_state
-        key: report-state-${{ github.run_id }}
-        restore-keys: report-state-
+        # 要清掉發送紀錄時，把 v2 改成下一個數字
+        key: report-state-v2-${{ github.run_id }}
+        restore-keys: report-state-v2-
 
     - name: 執行監控腳本
       env:
         TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
         CHAT_ID: ${{ secrets.CHAT_ID }}
+        AUTO_RUN: ${{ inputs.auto }}
+        DRY_RUN: ${{ inputs.dry_run }}
       run: python main.py
 
     - name: 記錄這次發送的資料日期
@@ -55,7 +67,7 @@ jobs:
       uses: actions/cache/save@v6
       with:
         path: report_state
-        key: report-state-${{ github.run_id }}
+        key: report-state-v2-${{ github.run_id }}
 
     # 公開 repo 60 天沒有活動，GitHub 會自動停用排程
     # 每次執行完都重新啟用一次，重置 60 天的計時
