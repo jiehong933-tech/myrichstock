@@ -20,6 +20,9 @@ NOTIFY_EVERY_DAY = True
 STATE_FILE = "report_state/last_report_date.txt"
 # 最新資料超過這麼多天沒更新，就當作 Yahoo 出問題（農曆春節最長大約休市 9 天）
 STALE_DAYS = 14
+# 台股 13:30 收盤，Yahoo 大約 14:00 前會有收盤價；這之前今天那一筆是盤中價格，不能當收盤
+CLOSE_READY_HOUR = 14
+WEEKDAY_NAMES = "一二三四五六日"
 
 # === 2. 設定監控股票 ===
 # 每一檔的近一年配息都會自動從 Yahoo 計算，不用手動填配息
@@ -83,12 +86,19 @@ def fetch_history(ticker, period):
             time.sleep(10 * attempt)
         try:
             # auto_adjust=False：拿交易所實際收盤價，不是還原權值後的價格
-            hist = yf.Ticker(ticker).history(period=period, auto_adjust=False)
+            hist = drop_intraday(yf.Ticker(ticker).history(period=period, auto_adjust=False))
             if "Close" in hist and hist["Close"].notna().any():
                 return hist
         except Exception as e:
             error = e
     raise RuntimeError(f"抓取失敗（{error}）")
+
+def drop_intraday(hist):
+    """台灣 14:00 前，今天那一筆是盤中價格，先拿掉，只用已經收盤的交易日"""
+    now = datetime.now(TW_TZ)
+    if now.hour >= CLOSE_READY_HOUR or hist.empty:
+        return hist
+    return hist[hist.index.date < now.date()]
 
 def price_change(closes):
     """回傳 (最新收盤價, 漲跌, 漲跌幅%)"""
@@ -339,11 +349,11 @@ def main():
     if latest_date and (now.date() - latest_date).days > STALE_DAYS:
         errors.append(f"Yahoo 最新資料停在 {latest_date}，已經超過 {STALE_DAYS} 天沒更新")
 
-    # 排程執行時，沒有比上次發送更新的資料就不發：可能是休市，或 Yahoo 還沒更新收盤價（等下一次排程）
-    # 不能拿「今天日期」判斷，因為 GitHub 排程常延遲到台灣半夜才執行
-    is_scheduled = os.environ.get("GITHUB_EVENT_NAME") == "schedule"
+    # 自動執行（GitHub 排程，或外部排程呼叫時帶 auto=true）時，沒有比上次發送更新的資料就不發：
+    # 可能是休市，或 Yahoo 還沒更新收盤價（等下一次）。不能拿「今天日期」判斷，因為 GitHub 排程常延遲到隔天才執行
+    is_auto_run = os.environ.get("GITHUB_EVENT_NAME") == "schedule" or os.environ.get("AUTO_RUN") == "true"
     last_report_date = read_last_report_date()
-    if is_scheduled and not errors and last_report_date and latest_date <= last_report_date:
+    if is_auto_run and not errors and last_report_date and latest_date <= last_report_date:
         print(f"💤 最新資料是 {latest_date}，上次已經發過（休市或 Yahoo 還沒更新），不重複發送。")
         return 0
 
@@ -356,10 +366,12 @@ def main():
         print("💤 無買點，不打擾。")
         return 0
 
-    title = f"📅 <b>{now:%Y-%m-%d %H:%M} 股市日報</b>"
-    if latest_date and latest_date != now.date():
-        title += f"（資料日 {latest_date}）"
-    parts = [title]
+    # 標題用收盤日；GitHub 排程常常延遲，實際發送時間另外寫在下一行
+    if latest_date:
+        title = f"📅 <b>{latest_date:%Y-%m-%d}（{WEEKDAY_NAMES[latest_date.weekday()]}）收盤日報</b>"
+    else:
+        title = "📅 <b>股市日報</b>"
+    parts = [f"{title}\n🕐 發送時間：{now:%m/%d %H:%M}"]
     if has_opportunity:
         parts.append("🔥 <b>老闆，發現便宜好貨！</b>")
     if quote_lines:
@@ -372,8 +384,8 @@ def main():
         parts.append("⚠️ <b>抓取失敗</b>\n" + "\n".join(html.escape(e) for e in errors))
 
     sent = send_telegram_notify(token, chat_id, "\n\n".join(parts))
-    # 只記錄排程的發送：手動執行可能在盤中，記下來會讓收盤後的排程以為已經發過
-    if sent and is_scheduled and latest_date and (not last_report_date or latest_date > last_report_date):
+    # 只記錄自動執行的發送；手動執行是額外看一次，不影響每天的自動日報
+    if sent and is_auto_run and latest_date and (not last_report_date or latest_date > last_report_date):
         save_last_report_date(latest_date)
 
     # 有任何失敗就回傳 1，讓 GitHub Actions 顯示紅燈並寄信通知
