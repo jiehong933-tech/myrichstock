@@ -14,6 +14,10 @@ on:
         description: '外部排程呼叫用：同一天的資料只發一次（手動執行不用勾）'
         type: boolean
         default: false
+      dry_run:
+        description: '試跑：只在執行紀錄印出報告，不發送 Telegram、不記錄'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -55,6 +59,7 @@ jobs:
         TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
         CHAT_ID: ${{ secrets.CHAT_ID }}
         AUTO_RUN: ${{ inputs.auto }}
+        DRY_RUN: ${{ inputs.dry_run }}
       run: python main.py
 
     - name: 記錄這次發送的資料日期

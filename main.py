@@ -147,7 +147,7 @@ def build_quote(ticker, name):
     closes = hist["Close"].dropna()
     price, change, pct = price_change(closes)
     dividend, times = recent_year_dividend(hist)
-    print(f"  收盤 {price:.2f}，近一年配息 {dividend:.3f}（{times} 次）")
+    print(f"  {closes.index[-1].date()} 收盤 {price:.2f}，近一年配息 {dividend:.3f}（{times} 次）")
 
     code = ticker.removesuffix(".TW")
     lines = [f"• {html.escape(name)} ({code})：<code>{price:.2f}</code> {format_change(change, pct)}"]
@@ -166,7 +166,7 @@ def build_valuation(ticker, info):
     closes = hist["Close"].dropna()
     price, change, pct = price_change(closes)
     dividend, times = recent_year_dividend(hist)
-    print(f"  收盤 {price:.2f}，近一年配息 {dividend:.3f}（{times} 次）")
+    print(f"  {closes.index[-1].date()} 收盤 {price:.2f}，近一年配息 {dividend:.3f}（{times} 次）")
     if not times:
         raise RuntimeError("抓不到近一年的配息資料")
 
@@ -318,6 +318,11 @@ def main():
 
     now = datetime.now(TW_TZ)
     print(f"執行時間：{now:%Y-%m-%d %H:%M}")
+    if os.environ.get("DRY_RUN") == "true":  # TEMP-DIAG
+        for t in ("0050.TW", "0056.TW"):  # TEMP-DIAG
+            print(t, yf.Ticker(t).history(period="10d", auto_adjust=False)[["Close"]].tail(4).to_string())  # TEMP-DIAG
+        twse = requests.get(TWSE_DAILY_URL, timeout=30).json()  # TEMP-DIAG
+        print([x for x in twse if x.get("Code") in ("0050", "0056")])  # TEMP-DIAG
 
     quote_lines, valuation_blocks, errors, data_dates = [], [], [], []
     has_opportunity = False
@@ -383,7 +388,11 @@ def main():
     if errors:
         parts.append("⚠️ <b>抓取失敗</b>\n" + "\n".join(html.escape(e) for e in errors))
 
-    sent = send_telegram_notify(token, chat_id, "\n\n".join(parts))
+    message = "\n\n".join(parts)
+    if os.environ.get("DRY_RUN") == "true":
+        print("🧪 試跑模式：不發送 Telegram、不記錄，報告內容如下\n" + message)
+        return 1 if errors else 0
+    sent = send_telegram_notify(token, chat_id, message)
     # 只記錄自動執行的發送；手動執行是額外看一次，不影響每天的自動日報
     if sent and is_auto_run and latest_date and (not last_report_date or latest_date > last_report_date):
         save_last_report_date(latest_date)
