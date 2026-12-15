@@ -5,7 +5,7 @@ import os
 import re
 import sys
 import time
-from datetime import date, datetime, timezone, timedelta
+from datetime import datetime, timezone, timedelta
 
 import pandas as pd
 import requests
@@ -57,8 +57,8 @@ TDCC_URLS = [
     "https://opendata.tdcc.com.tw/getOD.ashx?id=1-5",
     "https://smart.tdcc.com.tw/opendata/getOD.ashx?id=1-5",
 ]
-# 證交所每日收盤行情：最新一天的收盤價、漲跌、中文名稱
-TWSE_DAILY_URL = "https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL"
+# 證交所「每日收盤行情」：可以指定日期查，收盤後當天就有（OpenAPI 版本要到隔天清晨約 5 點才更新）
+TWSE_DAILY_URL = "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?date={day:%Y%m%d}&type=ALLBUT0999&response=json"
 BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36"
 
 # === 3. 發送 Telegram 通知函式 ===
@@ -101,32 +101,47 @@ def drop_intraday(hist):
         return hist
     return hist[hist.index.date < now.date()]
 
-def fetch_twse_daily():
-    """證交所每日收盤行情，回傳 {代號: {"name", "date", "close", "change"}}；抓不到就回傳空 dict
+def fetch_twse_daily(now):
+    """證交所最近一個交易日的收盤行情，回傳 {代號: {"name", "date", "close", "change"}}；抓不到就回傳空 dict
 
-    Yahoo 的台股日線偶爾會整天缺資料、或隔天才補上，所以最新一天的收盤以證交所為準。
+    Yahoo 的台股日線半夜常缺最新一天、隔天才補上，所以最新一天的收盤以證交所為準。
+    從今天（14:00 前從昨天）開始查，遇到休市日就再往前一天。
     """
-    try:
-        resp = requests.get(TWSE_DAILY_URL, timeout=30)
-        resp.raise_for_status()
-        items = resp.json()
-    except (requests.RequestException, ValueError) as e:
-        print(f"⚠️ 證交所收盤行情抓取失敗，只用 Yahoo 的資料：{e}")
-        return {}
+    day = now.date() if now.hour >= CLOSE_READY_HOUR else now.date() - timedelta(days=1)
+    for _ in range(12):  # 最長的連假（農曆春節）大約 9 天
+        try:
+            resp = requests.get(TWSE_DAILY_URL.format(day=day), timeout=30)
+            resp.raise_for_status()
+            data = resp.json()
+            if data.get("stat") == "OK":
+                return parse_twse_daily(data, day)
+        except (requests.RequestException, ValueError, KeyError, TypeError, IndexError) as e:
+            print(f"⚠️ 證交所收盤行情抓取失敗，只用 Yahoo 的資料：{e!r}")
+            return {}
+        day -= timedelta(days=1)
+        time.sleep(2)  # 證交所會擋太密集的查詢
+    print("⚠️ 證交所最近 12 天都沒有收盤行情，只用 Yahoo 的資料")
+    return {}
 
+def parse_twse_daily(data, day):
+    """從「每日收盤行情」的表格取出每一檔的名稱、收盤價、漲跌"""
+    table = next((t for t in data["tables"] if "證券代號" in (t.get("fields") or [])), None)
+    if table is None:
+        raise ValueError("找不到每日收盤行情的表格")
+    fields = table["fields"]
+    i_code, i_name, i_close, i_sign, i_diff = (
+        fields.index(name) for name in ("證券代號", "證券名稱", "收盤價", "漲跌(+/-)", "漲跌價差")
+    )
     daily = {}
-    for item in items:
+    for row in table["data"]:
+        info = daily[row[i_code].strip()] = {"name": row[i_name].strip(), "date": day, "close": None, "change": None}
+        sign = re.sub(r"<[^>]+>", "", row[i_sign]).strip()  # +、-、空白是平盤、X 是不比價（例如除權息）
         try:
-            info = daily[item["Code"]] = {"name": item["Name"], "date": None, "close": None, "change": None}
-        except (KeyError, TypeError):
-            continue
-        try:
-            roc = item["Date"]  # 民國年，例如 1151201
-            info["date"] = date(int(roc[:-4]) + 1911, int(roc[-4:-2]), int(roc[-2:]))
-            info["close"] = float(item["ClosingPrice"].replace(",", ""))
-            info["change"] = float(item["Change"].replace(",", ""))
-        except (KeyError, TypeError, ValueError):
-            pass  # 當天沒成交（收盤價是 --）或漲跌欄位不是數字
+            info["close"] = float(row[i_close].replace(",", ""))
+            if sign in ("+", "-", ""):
+                info["change"] = float(row[i_diff].replace(",", "")) * (-1 if sign == "-" else 1)
+        except ValueError:
+            pass  # 當天沒成交，收盤價是 --
     return daily
 
 def official_close(twse, ticker):
@@ -240,6 +255,10 @@ def build_valuation(ticker, info, twse):
     else:
         lines.append(f"🟢 <b>【觀望】</b>還差 {price - cheap_price:.2f} 元")
     return "\n".join(lines), is_buy, day
+
+def stale_note(text, day, latest_date):
+    """這一檔的資料比報告日期舊時，在後面註明，避免把舊價格當成最新的"""
+    return text if day >= latest_date else f"{text}\n   ⚠️ 只有 {day:%m/%d} 的資料"
 
 # === 7. 今年以來漲幅（正二 + 受益人數前五的主動式 ETF） ===
 def fetch_active_etf_holders():
@@ -361,10 +380,11 @@ def main():
 
     now = datetime.now(TW_TZ)
     print(f"執行時間：{now:%Y-%m-%d %H:%M}")
-    twse = fetch_twse_daily()
-    print(f"證交所收盤行情：{len(twse)} 筆")
+    twse = fetch_twse_daily(now)
+    twse_day = next(iter(twse.values()))["date"] if twse else None
+    print(f"證交所收盤行情：{twse_day}，{len(twse)} 筆")
 
-    quote_lines, valuation_blocks, errors, data_dates = [], [], [], []
+    quote_items, valuation_items, errors = [], [], []  # (文字, 資料日期)
     has_opportunity = False
 
     for ticker, name in quote_targets.items():
@@ -375,8 +395,7 @@ def main():
             print(f"❌ {ticker} {e}")
             errors.append(f"{ticker} {e}"[:200])
             continue
-        quote_lines.append(line)
-        data_dates.append(data_date)
+        quote_items.append((line, data_date))
 
     for ticker, info in dividend_targets.items():
         print(f"正在檢查 {ticker}...")
@@ -386,11 +405,10 @@ def main():
             print(f"❌ {ticker} {e}")
             errors.append(f"{ticker} {e}"[:200])
             continue
-        valuation_blocks.append(block)
-        data_dates.append(data_date)
+        valuation_items.append((block, data_date))
         has_opportunity = has_opportunity or is_buy
 
-    latest_date = max(data_dates) if data_dates else None
+    latest_date = max((day for _, day in quote_items + valuation_items), default=None)
     if latest_date and (now.date() - latest_date).days > STALE_DAYS:
         errors.append(f"Yahoo 最新資料停在 {latest_date}，已經超過 {STALE_DAYS} 天沒更新")
 
@@ -419,12 +437,12 @@ def main():
     parts = [f"{title}\n🕐 發送時間：{now:%m/%d %H:%M}"]
     if has_opportunity:
         parts.append("🔥 <b>老闆，發現便宜好貨！</b>")
-    if quote_lines:
-        parts.append("📈 <b>報價</b>\n" + "\n".join(quote_lines))
+    if quote_items:
+        parts.append("📈 <b>報價</b>\n" + "\n".join(stale_note(t, d, latest_date) for t, d in quote_items))
     parts.append(ytd_section)
-    if valuation_blocks:
+    if valuation_items:
         parts.append("💰 <b>高股息估價</b>")
-        parts += valuation_blocks
+        parts += [stale_note(t, d, latest_date) for t, d in valuation_items]
     if errors:
         parts.append("⚠️ <b>抓取失敗</b>\n" + "\n".join(html.escape(e) for e in errors))
 
