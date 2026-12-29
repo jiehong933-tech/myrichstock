@@ -31,7 +31,7 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15  # Yahoo 和證交所全掛時，重試要等將近 10 分鐘，要留時間發出錯誤通知
 
     steps:
     - name: 下載程式碼
