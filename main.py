@@ -101,6 +101,19 @@ def drop_intraday(hist):
         return hist
     return hist[hist.index.date < now.date()]
 
+def get_json(url):
+    """抓 JSON，失敗時等幾秒再試，最多 3 次（GitHub 的機器偶爾會查不到 DNS）"""
+    for attempt in range(3):
+        if attempt:
+            time.sleep(5 * attempt)
+        try:
+            resp = requests.get(url, timeout=30)
+            resp.raise_for_status()
+            return resp.json()
+        except (requests.RequestException, ValueError) as e:
+            error = e
+    raise error
+
 def fetch_twse_daily(now):
     """證交所最近一個交易日的收盤行情，回傳 {代號: {"name", "date", "close", "change"}}；抓不到就回傳空 dict
 
@@ -110,9 +123,7 @@ def fetch_twse_daily(now):
     day = now.date() if now.hour >= CLOSE_READY_HOUR else now.date() - timedelta(days=1)
     for _ in range(12):  # 最長的連假（農曆春節）大約 9 天
         try:
-            resp = requests.get(TWSE_DAILY_URL.format(day=day), timeout=30)
-            resp.raise_for_status()
-            data = resp.json()
+            data = get_json(TWSE_DAILY_URL.format(day=day))
             if data.get("stat") == "OK":
                 return parse_twse_daily(data, day)
         except (requests.RequestException, ValueError, KeyError, TypeError, IndexError) as e:
@@ -296,7 +307,7 @@ def fetch_active_etf_holders():
     return data_date, holders
 
 def performance(ticker, year, twse):
-    """回傳 (今年以來報酬, 成立以來報酬, 成立日)；用還原權值價計算，所以有含配息
+    """回傳 (今年以來報酬, 成立以來報酬, 成立日, 資料日期)；用還原權值價計算，所以有含配息
 
     Yahoo 的台股 ETF 資料從基金成立日（募集期的淨值，通常是 10 元）開始，
     所以第一筆就是成立以來的起點。
@@ -309,21 +320,26 @@ def performance(ticker, year, twse):
     price = prices.iloc[-1]
     before = prices[prices.index.year < year]
     year_start = before.iloc[-1] if not before.empty else prices.iloc[0]
-    return price / year_start - 1, price / prices.iloc[0] - 1, prices.index[0].date()
+    return price / year_start - 1, price / prices.iloc[0] - 1, prices.index[0].date(), prices.index[-1].date()
 
-def build_ytd_section(year, twse):
-    """回傳 (區塊文字, 錯誤清單)；year 是收盤日的年份"""
+def build_ytd_section(report_date, twse):
+    """回傳 (區塊文字, 錯誤清單)
+
+    年份看收盤日，不看執行當天：12/31 的日報拖到 1/1 才發時，算的還是 12/31 那一年。
+    """
+    year = report_date.year
     lines, errors = [f"🏁 <b>{year} 今年以來漲幅</b>（含息）"], []
 
     for ticker, name in ytd_targets.items():
         print(f"正在計算 {ticker} 今年以來漲幅...")
         try:
-            ytd, _, _ = performance(ticker, year, twse)
-            print(f"  今年 {ytd:+.2%}")
+            ytd, _, _, day = performance(ticker, year, twse)
+            print(f"  {day} 今年 {ytd:+.2%}")
         except Exception as e:
             errors.append(f"{ticker} {e}"[:200])
             continue
-        lines.append(f"• {html.escape(name)} ({ticker.removesuffix('.TW')})：<code>{ytd:+.2%}</code>")
+        line = f"• {html.escape(name)} ({ticker.removesuffix('.TW')})：<code>{ytd:+.2%}</code>"
+        lines.append(stale_note(line, day, report_date))
 
     names = {code: info["name"] for code, info in twse.items()}
     print("正在抓集保受益人數...")
@@ -344,8 +360,8 @@ def build_ytd_section(year, twse):
         print(f"正在計算 {code}（受益人 {count} 人）...")
         for ticker in tickers:
             try:
-                ytd, since_inception, founded = performance(ticker, year, twse)
-                print(f"  {ticker} 今年 {ytd:+.2%}，成立以來 {since_inception:+.2%}（{founded} 成立）")
+                ytd, since_inception, founded, day = performance(ticker, year, twse)
+                print(f"  {day} {ticker} 今年 {ytd:+.2%}，成立以來 {since_inception:+.2%}（{founded} 成立）")
                 break
             except Exception as e:
                 error = e
@@ -353,9 +369,8 @@ def build_ytd_section(year, twse):
             errors.append(f"{code} {error}"[:200])
             continue
         lines.append(f"{rank}. {html.escape(names.get(code, ''))} ({code})｜{count / 10000:.1f} 萬人")
-        lines.append(
-            f"   今年 <code>{ytd:+.2%}</code>｜成立以來 <code>{since_inception:+.2%}</code>（{founded} 成立）"
-        )
+        line = f"   今年 <code>{ytd:+.2%}</code>｜成立以來 <code>{since_inception:+.2%}</code>（{founded} 成立）"
+        lines.append(stale_note(line, day, report_date))
     return "\n".join(lines), errors
 
 def read_last_report_date():
@@ -420,9 +435,7 @@ def main():
         print(f"💤 最新資料是 {latest_date}，上次已經發過（休市或 Yahoo 還沒更新），不重複發送。")
         return 0
 
-    # 「今年以來」看收盤日的年份，不看執行當天：12/31 的日報拖到 1/1 才發時，算的還是 12/31 那一年
-    report_year = (latest_date or now).year
-    ytd_section, ytd_errors = build_ytd_section(report_year, twse)
+    ytd_section, ytd_errors = build_ytd_section(latest_date or twse_day or now.date(), twse)
     for e in ytd_errors:
         print(f"❌ {e}")
     errors += ytd_errors
