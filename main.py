@@ -312,7 +312,7 @@ def performance(ticker, year, twse):
     return price / year_start - 1, price / prices.iloc[0] - 1, prices.index[0].date()
 
 def build_ytd_section(year, twse):
-    """回傳 (區塊文字, 錯誤清單)"""
+    """回傳 (區塊文字, 錯誤清單)；year 是收盤日的年份"""
     lines, errors = [f"🏁 <b>{year} 今年以來漲幅</b>（含息）"], []
 
     for ticker, name in ytd_targets.items():
@@ -420,7 +420,9 @@ def main():
         print(f"💤 最新資料是 {latest_date}，上次已經發過（休市或 Yahoo 還沒更新），不重複發送。")
         return 0
 
-    ytd_section, ytd_errors = build_ytd_section(now.year, twse)
+    # 「今年以來」看收盤日的年份，不看執行當天：12/31 的日報拖到 1/1 才發時，算的還是 12/31 那一年
+    report_year = (latest_date or now).year
+    ytd_section, ytd_errors = build_ytd_section(report_year, twse)
     for e in ytd_errors:
         print(f"❌ {e}")
     errors += ytd_errors
